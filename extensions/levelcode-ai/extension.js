@@ -2465,7 +2465,11 @@ async function agentFlow(text, imageBlocks, opts) {
 	activeAgentRun = runToken;
 	try {
 		await runAgent({
-			messages: withImages(agentMessages), // persists across runs → the agent remembers the session
+			// THE transcript, never a copy of it: the run appends its turns here, which is how the next goal,
+			// Continue, Retry, a reply button and the session log come to have them. An image stays a ref in
+			// it; `wireMessages` puts the bytes in, for one request at a time (see imageWire).
+			messages: agentMessages,            // persists across runs → the agent remembers the session
+			wireMessages: imageWire(),
 			plan: agentPlan,                    // the conversation's task list (update_plan / wrap_up keep it)
 			takeSteers: () => steerInbox.splice(0),   // "Send now" messages, taken at the loop's next step
 			providerId: req.providerId,         // Anthropic native, or an OpenAI-shaped provider via translation (P2)
@@ -2731,23 +2735,57 @@ function labelImages(blocks) {
 }
 
 /**
- * A copy of `msgs` with every stored image turned into a real wire block.
+ * `msgs` as ONE provider request carries them: every stored image turned into a real wire block.
  *
  * A COPY, deliberately. `agentMessages` persists across runs and is what recordTurn writes to the
- * session log — materializing in place would put megabytes of base64 into both.
+ * session log — materializing in place would put megabytes of base64 into both. (When no message
+ * holds an image there is nothing to copy, and `msgs` itself comes back.)
+ *
+ * And only ever for a request: nothing may APPEND to what this returns. To v1.4.1 agentFlow handed
+ * this copy to runAgent as its transcript. The run appended every turn to it, the copy went with the
+ * run, and from the first screenshot on a chat kept the person's goals and nothing the agent did.
+ *
+ * `encoded` is optional: a Map (ref → wire block) for a caller that builds many requests, so each
+ * image is read and encoded once — see imageWire.
+ * @param {any[]} msgs
+ * @param {Map<string, any>} [encoded]
+ * @returns {any[]}
  */
-function withImages(msgs) {
+function withImages(msgs, encoded) {
 	if (!Array.isArray(msgs)) { return msgs; }
+	/** @param {any} msg */
+	const holdsImage = (msg) => !!msg && Array.isArray(msg.content) && msg.content.some((b) => b && b.type === 'image' && b.ref);
+	if (!msgs.some(holdsImage)) { return msgs; }
 	const paths = imageRoot();
 	if (!paths) { return msgs; }
-	let touched = false;
-	const out = msgs.map((msg) => {
-		if (!msg || !Array.isArray(msg.content)) { return msg; }
-		if (!msg.content.some((b) => b && b.type === 'image' && b.ref)) { return msg; }
-		touched = true;
-		return { ...msg, content: msg.content.map((b) => imageStore.materialize(paths.root, paths.slug, b)) };
-	});
-	return touched ? out : msgs;
+	/** @param {any} b */
+	const wireBlock = (b) => {
+		if (!encoded || !b || b.type !== 'image' || b.source || !b.ref) { return imageStore.materialize(paths.root, paths.slug, b); }
+		let wire = encoded.get(b.ref);
+		if (!wire) {
+			wire = imageStore.materialize(paths.root, paths.slug, b);
+			// One block now serves every request of the run, so a request must not be able to change it.
+			Object.freeze(wire.source); Object.freeze(wire);
+			encoded.set(b.ref, wire);
+		}
+		return wire;
+	};
+	return msgs.map((msg) => (holdsImage(msg) ? { ...msg, content: msg.content.map(wireBlock) } : msg));
+}
+
+/**
+ * One agent run's `wireMessages`: its transcript as a request carries it, built again for each request.
+ *
+ * The run appends to `agentMessages` itself, where an image is a ref. This is the other half — the
+ * bytes go into each request and nowhere else. A run makes a request per step and an attached image
+ * rides every one of them (docs/IMAGES.md, D9), so the encoded block is kept for as long as the run
+ * lasts: one read and one base64 pass per image per run, not per request. It goes when the run does.
+ * @returns {(msgs: any[]) => any[]}
+ */
+function imageWire() {
+	/** @type {Map<string, any>} */
+	const encoded = new Map();
+	return (msgs) => withImages(msgs, encoded);
 }
 
 /**

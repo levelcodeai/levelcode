@@ -892,12 +892,15 @@ async function runTool(tu, ctx) {
 /**
  * Run the agent loop until the model stops calling tools (or the step cap / abort).
  * `ctx.messages` is the persistent session transcript — already seeded with the new user goal —
- * and is appended to in place, so subsequent runs remember this one.
- * @param {{messages:any[], providerId:string, apiKey:string, baseURL?:string, model:string, maxSteps:number,
+ * and is appended to in place, so subsequent runs remember this one. It must be THE transcript, never a
+ * copy of it: what a request should carry in its place (a stored image as bytes) is `ctx.wireMessages`.
+ * @param {{messages:any[], wireMessages?:(messages:any[])=>any[], providerId:string, apiKey:string, baseURL?:string, model:string, maxSteps:number,
  *          post:(m:any)=>void, approve:(req:any)=>Promise<boolean>,
  *          applyEdit:(req:any)=>Promise<boolean>, signal:AbortSignal}} ctx
  *   providerId/baseURL select the model provider (Anthropic native, or any OpenAI-shaped one via the
  *   tool-use translation layer); applyEdit applies file edits (apply-then-review); approve gates run_command only.
+ *   wireMessages(messages) answers with the messages one request sends; it is called for every request and
+ *   must leave `messages` as it found them.
  */
 // A gateway 401 (expired LevelCode access token) surfaces as "<provider> API 401: …" or the raw
 // "Signature has expired". Used to trigger ONE token-refresh + retry inside the agent loop (mirrors
@@ -1261,6 +1264,11 @@ async function runAgent(ctx) {
 		: 0;
 
 	const messages = ctx.messages;
+	// What a request CARRIES is not always what the transcript HOLDS: a pasted image is a ref in `messages` (and in
+	// the session log written from it), and the host's `wireMessages` puts the bytes in for the wire. That view is
+	// built for each request and never kept. Everything this loop appends goes to `messages` itself — to v1.4.1 a
+	// chat holding an image ran on a materialized copy instead, and every turn appended here was lost with it.
+	const onWire = typeof ctx.wireMessages === 'function' ? ctx.wireMessages : null;
 	if (ctx.diagrams) { ctx.diagrams.beginRun(); }   // nothing owed from an earlier run; repair passes reset
 	// tool_use ids whose placeholder already carries its title (the spec streams; the title arrives early)
 	const diagramTitled = new Set();
@@ -1407,7 +1415,7 @@ async function runAgent(ctx) {
 				providerId: ctx.providerId, baseURL: ctx.baseURL, label: ctx.label,
 				apiKey: ctx.apiKey, model: ctx.model, maxTokens: perTurnMax, system: system,
 				reasoningEffort: catalog.reasoningEffortFor(ctx.model, 'agent'),
-				messages, tools: tools, signal: ctx.signal,
+				messages: onWire ? onWire(messages) : messages, tools: tools, signal: ctx.signal,
 				onText: (t) => { streamed = true; textChars += t.length; ctx.post({ type: 'agentDelta', text: t }); },
 				onToolStart: (name, id) => {
 					dbg('tool.start', { name });

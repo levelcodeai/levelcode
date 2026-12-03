@@ -139,7 +139,11 @@ The in-memory message and the session log carry:
 { type: 'image', ref: '<sha256>', media_type: 'image/webp', w: 2000, h: 1125, bytes: 115_112 }
 ```
 
-Bytes live at `media/<sha256>.<ext>` beside the session index. Base64 is materialized **only** when building the provider request, and never retained.
+Bytes live at `media/<sha256>.<ext>` beside the session index. Base64 is materialized **only** when building a provider request, and is never written to the conversation or to the session log.
+
+**⚠️ Corrected after release.** Up to v1.4.1 the agent did this once per *run*, not per request: `agentFlow` handed `runAgent` a materialized **copy** of the transcript to work on. The run appended its turns to the copy and the copy was dropped when the run ended, so from the first image on, a conversation and its session file kept the person's goals and nothing the agent did. Every later goal, Continue, Retry and reply button started a model with no record of its own reads, edits and results, and a resumed session showed one side.
+
+The run now appends to the transcript itself, where an image stays a ref, and the bytes are put in for each request (`wireMessages` on the run's options, built by `imageWire`). A run makes a request per step and an image rides every one of them (D9), so the encoded block is kept in memory until the run ends — one read of the file per run, not per request — and goes with it. `test/imageRunTranscript.test.js` runs the real loop over this; the test that existed before matched the call site by pattern, and required the copy.
 
 Three reasons. The session JSONL is append-only and fully re-read on resume — multi-megabyte base64 lines make it slow to parse and impossible to read. `postMessage` between webview and extension host would otherwise carry the same blob twice. And content addressing means the same screenshot pasted twice is one file, which is the common case when someone re-pastes after a failed send.
 
@@ -315,3 +319,4 @@ Kept deliberately, because a design note that records where it was wrong is wort
 | The vision gate reads the **model** flag | **Provider and model** must both allow it | `custom` would otherwise take images by model name alone |
 | Drop is handled **in the webview** | Needed a **core patch** | A webview iframe is never offered an OS file drop |
 | `describeCaps` "does not read" the vision flag | It does; nothing **gated** on it | Caught in review |
+| Bytes are materialized when a **request** is built | For the agent, once per **run**, into a copy the run then worked on — until v1.4.1 | The run's turns went to the copy and were lost with it. Fixed: built per request, and the run appends to the transcript itself |
