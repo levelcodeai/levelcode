@@ -116,12 +116,23 @@ test('HOST: images become refs in the conversation, and bytes only at request ti
 
 	// A copy, not a mutation: agentMessages persists across runs and is what recordTurn writes.
 	const w = fnBody(ext, 'withImages');
-	assert.match(w, /msgs\.map\(/, 'withImages must map to a new array');
-	assert.match(w, /\{ \.\.\.msg, content:/, 'and copy each touched message rather than mutating it');
+	assert.match(w, /msgs\.map\(/, 'a request gets an array of its own — the transcript is not the thing that changes');
+	assert.match(w, /\{ \.\.\.msg, content:/, 'and a message that holds an image is copied rather than mutated');
 	assert.ok(!/msg\.content\[|\.content\s*=/.test(w), 'must not write into the caller\'s messages');
-	for (const site of ['withImages(conversation)', 'withImages(agentMessages)']) {
-		assert.ok(ext.includes(site), 'the request must materialize at: ' + site);
-	}
+	assert.ok(ext.includes('withImages(conversation)'), 'the chat request must materialize at: withImages(conversation)');
+
+	// The copy is for a REQUEST — never the transcript a run works on. This test used to require
+	// `withImages(agentMessages)` at the runAgent call, and so pinned the defect it sat next to: the run
+	// appended every turn to the copy, the copy went with the run, and a chat that held a screenshot
+	// kept the person's goals and nothing the agent did (imageRunTranscript.test.js runs the real thing).
+	const flow = fnBody(ext, 'agentFlow');
+	assert.match(flow, /\bmessages: agentMessages,/, 'runAgent must be handed agentMessages itself — it appends the run\'s turns to it');
+	assert.ok(!/withImages\(/.test(flow), 'a materialized copy handed to the run takes the run\'s turns with it');
+	assert.match(flow, /\bwireMessages: imageWire\(\)/, 'the run must be given the way to put the bytes into each request');
+	assert.match(fnBody(ext, 'imageWire'), /new Map\(\)[\s\S]*withImages\(msgs, encoded\)/,
+		'with a cache that lasts the run, so an image is read once and not once per request');
+	const agent = fs.readFileSync(path.join(__dirname, '..', 'agent.js'), 'utf8');
+	assert.match(agent, /messages: onWire \? onWire\(messages\) : messages,/, 'and the loop must build every request through it');
 });
 
 test('CONVERSATION: blocks only when there is an image', () => {
